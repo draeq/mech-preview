@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<title>Preview documents</title>
+<style>
+:root { color-scheme: dark; --bg: #14171c; --panel: #1d222a; --line: #2e3542; --text: #d8dde5; --dim: #9aa4b2; --accent: #6f9cff; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 system-ui, sans-serif; }
+#gate { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; box-sizing: border-box; }
+#gate input, #gate button { font: inherit; padding: 12px 14px; border-radius: 8px; border: 1px solid #3a4250; background: var(--panel); color: inherit; width: min(320px, 80vw); box-sizing: border-box; }
+#gate button { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+#gate button:disabled { opacity: .5; }
+#msg { min-height: 1.4em; color: var(--dim); text-align: center; }
+#app { display: none; }
+header { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line); padding: env(safe-area-inset-top) 0 0; }
+.bar { display: flex; align-items: center; gap: 10px; padding: 10px 14px 6px; }
+.bar .ver { color: var(--dim); font-size: 13px; flex: 1; }
+.bar a, .bar select { font: inherit; font-size: 14px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; text-decoration: none; }
+nav { display: flex; gap: 6px; overflow-x: auto; padding: 4px 14px 10px; scrollbar-width: none; }
+nav button { font: inherit; font-size: 14px; white-space: nowrap; color: var(--dim); background: none; border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; }
+nav button.on { color: #fff; background: #2f6fed; border-color: #2f6fed; }
+main { max-width: 760px; margin: 0 auto; padding: 8px 16px calc(40px + env(safe-area-inset-bottom)); }
+h1 { font-size: 1.45em; line-height: 1.25; } h2 { font-size: 1.2em; margin-top: 1.8em; border-top: 1px solid var(--line); padding-top: 1em; } h3 { font-size: 1.05em; }
+h1, h2, h3 { scroll-margin-top: 110px; }
+a { color: var(--accent); }
+code { font: 0.88em ui-monospace, Menlo, monospace; background: var(--panel); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+pre { background: var(--panel); padding: 10px 12px; border-radius: 8px; overflow-x: auto; } pre code { padding: 0; background: none; }
+ul, ol { padding-left: 1.3em; } li { margin: 0.25em 0; }
+li.task { list-style: none; margin-left: -1.2em; } .box { color: var(--dim); }
+.scroll { overflow-x: auto; margin: 1em 0; }
+table { border-collapse: collapse; font-size: 14px; min-width: 100%; }
+th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; } th { background: var(--panel); }
+blockquote { margin: 1em 0; padding: 4px 12px; border-left: 3px solid var(--line); color: var(--dim); }
+.pic { width: 100%; min-height: 120px; border-radius: 8px; border: 1px solid var(--line); margin: 8px 0; }
+.shots figure { margin: 0 0 22px; } .shots img { width: 100%; min-height: 120px; border-radius: 8px; border: 1px solid var(--line); } .shots figcaption { color: var(--dim); font-size: 13px; }
+</style>
+</head>
+<body>
+<form id="gate" autocomplete="off">
+  <div>Private preview — documents</div>
+  <input id="pass" type="password" placeholder="Passphrase" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <button id="go" type="submit">Open</button>
+  <div id="msg"></div>
+</form>
+<div id="app">
+  <header>
+    <div class="bar"><span class="ver" id="ver"></span><select id="toc" aria-label="Contents"></select><a href="../">Play</a></div>
+    <nav id="tabs"></nav>
+  </header>
+  <main id="doc"></main>
+</div>
+<script>
+// docs.bin.enc has the same layout and keys as the game's index.pck.enc
+// (see tools/preview.sh); inside is gzip-compressed JSON from tools/docs.py.
+// The screenshots are sealed apart, in shots/<name>.enc, with a key that is
+// inside the bundle; each is fetched and opened when it comes into view.
+const ITERATIONS = 600000;
+const STORE = 'preview-passphrase';  // shared with the game page
+const $ = (id) => document.getElementById(id);
+let bundle = null;
+let shotKeys = null;  // {enc, mac} for the screenshots
+const shotUrls = new Map();  // name -> promise of an object URL
+
+async function shotUrl(name) {
+  if (!shotUrls.has(name)) shotUrls.set(name, (async () => {
+    const r = await fetch('shots/' + encodeURIComponent(name) + '.enc');
+    if (!r.ok) throw new Error('download');
+    const data = new Uint8Array(await r.arrayBuffer());
+    const iv = data.subarray(0, 16), mac = data.subarray(16, 48), body = data.subarray(48);
+    const signed = new Uint8Array(16 + body.length); signed.set(iv, 0); signed.set(body, 16);
+    if (!await crypto.subtle.verify('HMAC', shotKeys.mac, mac, signed)) throw new Error('tampered');
+    const png = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, shotKeys.enc, body);
+    return URL.createObjectURL(new Blob([png], { type: 'image/png' }));
+  })().catch((e) => { shotUrls.delete(name); throw e; }));
+  return shotUrls.get(name);
+}
+
+const seen = new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    const img = e.target; seen.unobserve(img);
+    shotUrl(img.dataset.shot).then((u) => { img.src = u; }, () => { img.alt = 'Could not load ' + img.dataset.shot; });
+  }
+}, { rootMargin: '600px 0px' });
+
+function loadShots(root) {
+  for (const img of root.querySelectorAll('img[data-shot]')) seen.observe(img);
+}
+
+async function unseal(passphrase) {
+  const r = await fetch('docs.bin.enc', { cache: 'no-cache' });
+  if (!r.ok) throw new Error('download');
+  const data = new Uint8Array(await r.arrayBuffer());
+  const salt = data.subarray(0, 16), iv = data.subarray(16, 32), mac = data.subarray(32, 64), body = data.subarray(64);
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: ITERATIONS }, base, 512));
+  const macKey = await crypto.subtle.importKey('raw', bits.subarray(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  const signed = new Uint8Array(16 + body.length); signed.set(iv, 0); signed.set(body, 16);
+  if (!await crypto.subtle.verify('HMAC', macKey, mac, signed)) return null;
+  const encKey = await crypto.subtle.importKey('raw', bits.subarray(0, 32), 'AES-CBC', false, ['decrypt']);
+  const zipped = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, encKey, body);
+  const text = await new Response(new Blob([zipped]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+  return JSON.parse(text);
+}
+
+function show(id) {
+  const doc = bundle.docs.find((d) => d.id === id);
+  const main = $('doc'), toc = $('toc');
+  toc.innerHTML = '';
+  if (doc) {
+    main.innerHTML = doc.html;
+    loadShots(main);
+    toc.style.display = doc.toc.length ? '' : 'none';
+    toc.add(new Option('Contents', ''));
+    for (const h of doc.toc) toc.add(new Option((h.level === 3 ? '  · ' : '') + h.text, h.id));
+  } else {
+    toc.style.display = 'none';
+    main.innerHTML = '<h1>Screenshots</h1><div class="shots"></div>';
+    const box = main.querySelector('.shots');
+    for (const name of bundle.shots) {
+      const f = document.createElement('figure');
+      const img = new Image(); img.dataset.shot = name; img.alt = name;
+      const c = document.createElement('figcaption'); c.textContent = name;
+      f.append(img, c); box.append(f);
+    }
+    loadShots(box);
+  }
+  for (const b of $('tabs').children) b.classList.toggle('on', b.dataset.id === id);
+  if (location.hash.slice(1) !== id) history.replaceState(null, '', '#' + id);
+  window.scrollTo(0, 0);
+}
+
+async function start(data) {
+  bundle = data;
+  const k = Uint8Array.from(data.shot_key.match(/../g), (h) => parseInt(h, 16));
+  shotKeys = {
+    enc: await crypto.subtle.importKey('raw', k.subarray(0, 32), 'AES-CBC', false, ['decrypt']),
+    mac: await crypto.subtle.importKey('raw', k.subarray(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']),
+  };
+  $('gate').remove();
+  $('app').style.display = 'block';
+  $('ver').textContent = 'v' + data.version;
+  const names = { flow: 'Game flow', rules: 'UI rules', review: 'UX review', overnight: 'Overnight', tasks: 'Tasks', frontend: 'Front end', meta: 'Economy', spec: 'Spec', launch: 'Launch plan', changelog: 'Changelog', menu: 'Battle', shots: 'Screenshots' };
+  for (const id of [...data.docs.map((d) => d.id), 'shots']) {
+    const b = document.createElement('button');
+    b.textContent = names[id] || id; b.dataset.id = id;
+    b.onclick = () => show(id);
+    $('tabs').append(b);
+  }
+  $('toc').onchange = (e) => { if (e.target.value) $(e.target.value).scrollIntoView(); e.target.value = ''; };
+  const want = location.hash.slice(1);
+  show([...data.docs.map((d) => d.id), 'shots'].includes(want) ? want : data.docs[0].id);
+}
+
+async function open(passphrase, remembered) {
+  $('go').disabled = true; $('msg').textContent = 'Opening…';
+  let data = null;
+  try { data = await unseal(passphrase); }
+  catch (e) { $('msg').textContent = 'Could not load the documents. Check the connection and try again.'; $('go').disabled = false; return; }
+  if (!data) {
+    localStorage.removeItem(STORE);
+    $('msg').textContent = remembered ? '' : 'Wrong passphrase.';
+    $('go').disabled = false; return;
+  }
+  localStorage.setItem(STORE, passphrase);
+  await start(data);
+}
+
+$('gate').addEventListener('submit', (ev) => { ev.preventDefault(); if ($('pass').value) open($('pass').value, false); });
+if (!window.isSecureContext || !crypto.subtle || !window.DecompressionStream) {
+  $('msg').textContent = 'This page needs a secure (https) connection and a current browser.';
+  $('go').disabled = true;
+} else {
+  const saved = localStorage.getItem(STORE);
+  if (saved) open(saved, true);
+}
+</script>
+</body>
+</html>
