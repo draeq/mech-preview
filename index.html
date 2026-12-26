@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<title>Preview</title>
+<style>
+html, body { margin: 0; height: 100%; background: #14171c; color: #d8dde5; font: 16px system-ui, sans-serif; overflow: hidden; touch-action: none; }
+#canvas { display: block; width: 100%; height: 100%; outline: none; }
+#gate { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; background: #14171c; }
+#gate input, #gate button { font: inherit; padding: 12px 14px; border-radius: 8px; border: 1px solid #3a4250; background: #1d222a; color: inherit; width: min(320px, 80vw); box-sizing: border-box; }
+#gate button { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+#gate button:disabled { opacity: .5; }
+#msg { min-height: 1.4em; color: #9aa4b2; text-align: center; }
+/* One bar across the whole load: download, unlock, start. */
+#bar { width: min(320px, 80vw); height: 6px; border-radius: 3px; background: #1d222a; overflow: hidden; }
+#bar i { display: block; height: 100%; width: 0; background: #ffb020; }
+#gate.remembered input, #gate.remembered button { display: none; }
+/* The game is landscape only: a phone held upright is asked to turn. */
+#turn { display: none; position: fixed; inset: 0; z-index: 10; background: #070a0f; color: #e6ebf2; flex-direction: column; align-items: center; justify-content: center; gap: 18px; text-align: center; padding: 24px; }
+#turn .phone { width: 44px; height: 76px; border: 3px solid #5fd3ff; border-radius: 8px; animation: tilt 2.4s ease-in-out infinite; }
+#turn b { letter-spacing: .2em; font-size: 15px; } #turn span { color: #8a95a6; font-size: 14px; max-width: 260px; }
+@keyframes tilt { 0%, 30% { transform: rotate(0deg); } 60%, 100% { transform: rotate(-90deg); } }
+#turn button { font: inherit; font-weight: 700; letter-spacing: .12em; padding: 14px 20px; border: 0; background: #ffb020; color: #1a1004; }
+#turnmsg { min-height: 1.3em; }
+/* Upright and narrow: a phone, not an opened Fold or a tablet. */
+@media (orientation: portrait) and (max-aspect-ratio: 3/4) { #turn { display: flex; } }
+</style>
+<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+</head>
+<body>
+<canvas id="canvas" tabindex="0"></canvas>
+<div id="turn"><div class="phone"></div><b>MECH PLAYS IN LANDSCAPE</b>
+  <button id="fullscreen" type="button">TAP TO PLAY</button><span id="turnmsg"></span></div>
+<form id="gate" autocomplete="off">
+  <div>Private preview</div>
+  <input id="pass" type="password" placeholder="Passphrase" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <button id="go" type="submit">Open</button>
+  <div id="bar"><i></i></div>
+  <div id="msg"></div>
+</form>
+<script>
+// Put away (another app, another tab, the screen off), the page goes quiet at
+// once and takes up where it left off on return. The engine's own loop stops
+// with the page hidden, so it cannot do this itself: every sound context it
+// opens is kept here and paused from the page.
+const sounds = [];
+for (const name of ['AudioContext', 'webkitAudioContext']) {
+  const Real = window[name];
+  if (Real) window[name] = class extends Real { constructor(...a) { super(...a); sounds.push(this); if (document.hidden) this.suspend(); } };
+}
+function hush(away) {
+  for (const c of sounds) if (c.state !== 'closed') (away ? c.suspend() : c.resume()).catch(() => {});
+}
+document.addEventListener('visibilitychange', () => hush(document.hidden));
+window.addEventListener('pagehide', () => hush(true));
+window.addEventListener('pageshow', () => hush(document.hidden));
+</script>
+<script src="index.js"></script>
+<script>
+// The game's data file is published encrypted. Layout of index.pck.enc:
+//   salt (16 bytes) | iv (16) | HMAC-SHA256 of iv+ciphertext (32) | AES-256-CBC ciphertext
+// Keys come from the passphrase by PBKDF2-SHA256; see tools/preview.sh.
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":23148744,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const ITERATIONS = 600000;
+const STORE = 'preview-passphrase';
+const gate = document.getElementById('gate');
+const pass = document.getElementById('pass');
+const go = document.getElementById('go');
+const msg = document.getElementById('msg');
+const fill = document.querySelector('#bar i');
+const MB = 1048576;
+
+// Both downloads start as the page opens, while the passphrase is typed:
+// the engine (index.wasm, through Godot's own loader) and the sealed data
+// file. The bar is their bytes together, up to 85%; unlocking takes it to
+// 92%, the engine's start to 100%. Sizes are the unpacked bytes, which is
+// what a stream counts even when the server compresses.
+const load = { wasm: 0, wasmTotal: GODOT_CONFIG.fileSizes[GODOT_CONFIG.executable + '.wasm'] || 1,
+  pck: 0, pckTotal: (GODOT_CONFIG.fileSizes[GODOT_CONFIG.executable + '.pck'] || 1) + 80 };
+let stage = 'download';
+let note = '';  // a message that stands over the download count
+let opening = false;  // unlocked, waiting for the engine
+function show(fraction, text) {
+  fill.style.width = Math.round(Math.min(1, Math.max(0, fraction)) * 1000) / 10 + '%';
+  if (text !== undefined) msg.textContent = text;
+}
+function showDownload() {
+  if (stage !== 'download') return;
+  const got = load.wasm + Math.min(load.pck, load.pckTotal);
+  const all = load.wasmTotal + load.pckTotal;
+  const done = got >= all - 1;
+  show(0.85 * got / all, note || (done ? (opening ? 'Preparing…' : '') : 'Downloading ' + (got / MB).toFixed(0) + ' of ' + (all / MB).toFixed(0) + ' MB'));
+}
+let engine = null;
+let ready = null;
+function startEngine() {
+  if (!ready) {
+    engine = new Engine(Object.assign({}, GODOT_CONFIG, { onProgress: (loaded, total) => {
+      load.wasm = loaded;
+      if (total > 0) load.wasmTotal = total;
+      showDownload();
+    } }));
+    ready = engine.init(GODOT_CONFIG.executable);
+  }
+  return ready;
+}
+
+let sealed = null;
+function fetchSealed() {
+  if (!sealed) {
+    load.pck = 0;
+    sealed = fetch('index.pck.enc', { cache: 'no-cache' }).then(async (r) => {
+      if (!r.ok || !r.body) throw new Error('download');
+      const reader = r.body.getReader();
+      const parts = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        size += value.length;
+        load.pck = size;
+        showDownload();
+      }
+      load.pckTotal = size;
+      const all = new Uint8Array(size);
+      let at = 0;
+      for (const p of parts) { all.set(p, at); at += p.length; }
+      showDownload();
+      return all.buffer;
+    });
+    sealed.catch(() => { sealed = null; });
+  }
+  return sealed;
+}
+
+async function unseal(passphrase) {
+  const data = new Uint8Array(await fetchSealed());
+  const salt = data.subarray(0, 16);
+  const iv = data.subarray(16, 32);
+  const mac = data.subarray(32, 64);
+  const body = data.subarray(64);
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: salt, iterations: ITERATIONS }, base, 512));
+  const macKey = await crypto.subtle.importKey('raw', bits.subarray(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  const signed = new Uint8Array(16 + body.length);
+  signed.set(iv, 0);
+  signed.set(body, 16);
+  if (!await crypto.subtle.verify('HMAC', macKey, mac, signed)) return null;
+  const encKey = await crypto.subtle.importKey('raw', bits.subarray(0, 32), 'AES-CBC', false, ['decrypt']);
+  return crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv }, encKey, body);
+}
+
+async function open(passphrase, remembered) {
+  go.disabled = true;
+  if (remembered) gate.classList.add('remembered');
+  note = '';
+  showDownload();
+  let pack = null;
+  try {
+    await fetchSealed();
+    note = 'Unlocking…';
+    showDownload();
+    pack = await unseal(passphrase);
+  } catch (e) {
+    gate.classList.remove('remembered');
+    note = 'Could not load the preview. Check the connection and try again.';
+    showDownload();
+    go.disabled = false;
+    return;
+  }
+  if (!pack) {
+    localStorage.removeItem(STORE);
+    gate.classList.remove('remembered');
+    note = remembered ? '' : 'Wrong passphrase.';
+    go.disabled = false;
+    showDownload();
+    return;
+  }
+  localStorage.setItem(STORE, passphrase);
+  try {
+    note = '';
+    opening = true;
+    showDownload();
+    await startEngine();
+    stage = 'start';
+    show(0.92, 'Starting…');
+    const name = GODOT_CONFIG.executable + '.pck';
+    await engine.preloadFile(pack, name);
+    await engine.start({ args: ['--main-pack', name] });
+    show(1, '');
+    gate.remove();
+  } catch (e) {
+    gate.classList.remove('remembered');
+    msg.textContent = 'The game failed to start: ' + e;
+  }
+}
+
+// The installed game starts in landscape by itself. A web page may only go
+// full screen during a completed tap: on a phone, the finger lifting
+// (touchend, pointerup, click), not the finger landing. So every completed
+// tap while not full screen tries again: full screen can drop (a Back
+// gesture, an edge swipe), and with it the phone's own bars would cover
+// the game until the page was reloaded. Full screen hides the navigation
+// bar. The turn-your-phone screen shows only while a phone is held upright.
+const touch = window.matchMedia('(pointer: coarse)').matches;
+let landscapeDone = false;
+function goLandscape() {
+  if (!touch || document.fullscreenElement) return;
+  const el = document.documentElement;
+  if (!el.requestFullscreen) return;
+  el.requestFullscreen({ navigationUI: 'hide' }).then(() => {
+    landscapeDone = true;
+    return screen.orientation && screen.orientation.lock ? screen.orientation.lock('landscape').catch(() => {}) : null;
+  }).catch(() => {
+    document.getElementById('turnmsg').textContent = 'This browser cannot turn the game itself: turn your phone sideways.';
+  });
+}
+for (const kind of ['touchend', 'pointerup', 'click']) {
+  document.addEventListener(kind, goLandscape, true);
+}
+document.getElementById('fullscreen').addEventListener('click', goLandscape);
+
+gate.addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  goLandscape();
+  if (pass.value) open(pass.value, false);
+});
+
+if (!window.isSecureContext || !crypto.subtle) {
+  msg.textContent = 'This page needs a secure (https) connection.';
+  go.disabled = true;
+} else {
+  startEngine().catch(() => {
+    ready = null;
+    note = 'Could not load the game. Check the connection and reload.';
+    showDownload();
+  });
+  fetchSealed().catch(() => {});
+  showDownload();
+  const saved = localStorage.getItem(STORE);
+  if (saved) open(saved, true);
+}
+</script>
+</body>
+</html>
+
